@@ -212,13 +212,22 @@ export default function App() {
   // --- Orders, Reports, Modal & Toast State ---
   const [menuItems, setMenuItems] = useState(DEFAULT_MENU_ITEMS);
   const [orders, setOrders] = useState([]);
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
+  const [pendingOrders, setPendingOrders] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem(`sbp_pending_${appId}`) || '[]');
+    } catch {
+      return [];
+    }
+  });
+  const [receiptMode, setReceiptMode] = useState('customer'); // 'customer' | 'kot'
   const [reportFilter, setReportFilter] = useState('today'); // 'today' | 'week' | 'month' | 'all'
   const [orderSearch, setOrderSearch] = useState('');
   const [receiptOrder, setReceiptOrder] = useState(null);
   const [deleteConfirmOrder, setDeleteConfirmOrder] = useState(null);
   const [showMenuModal, setShowMenuModal] = useState(false);
   const [editingItem, setEditingItem] = useState(null);
-  const [itemForm, setItemForm] = useState({ name: '', category: 'Burgers', price: '', costPrice: '', emoji: '🍔', image: '' });
+  const [itemForm, setItemForm] = useState({ name: '', category: 'Burgers', price: '', costPrice: '', stock: '50', emoji: '🍔', image: '' });
   const [toastMsg, setToastMsg] = useState('');
 
   const notify = (msg) => {
@@ -313,6 +322,45 @@ export default function App() {
       unsubMenu();
     };
   }, [fbUser]);
+
+  // --- 3. Online/Offline Detection & Auto-Sync Queue ---
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      notify('Internet wapas aa gaya! Pending orders sync ho rahe hain...');
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      notify('Offline Mode ON: Orders phone mein save honge.');
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isOnline || !isFirebaseConfigured || !fbUser || pendingOrders.length === 0) return;
+    const syncPending = async () => {
+      const remaining = [];
+      for (const ord of pendingOrders) {
+        try {
+          const { id: _tempId, offlinePending: _op, ...cleanOrder } = ord;
+          await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'orders'), cleanOrder);
+        } catch (err) {
+          remaining.push(ord);
+        }
+      }
+      setPendingOrders(remaining);
+      localStorage.setItem(`sbp_pending_${appId}`, JSON.stringify(remaining));
+      if (remaining.length === 0) {
+        notify('Tamam offline orders Cloud par sync ho gaye!');
+      }
+    };
+    syncPending();
+  }, [isOnline, fbUser, pendingOrders]);
 
   // --- Login Handler ---
   const handleLogin = (e) => {
@@ -466,18 +514,52 @@ export default function App() {
         dateKey: getPKTDateKey(nowIso),
       };
 
-      if (isFirebaseConfigured) {
+      if (isFirebaseConfigured && isOnline) {
         const docRef = await addDoc(
           collection(db, 'artifacts', appId, 'public', 'data', 'orders'),
           newOrder
         );
+        setReceiptMode('customer');
         setReceiptOrder({ id: docRef.id, ...newOrder });
+      } else if (isFirebaseConfigured && !isOnline) {
+        // Offline queue: save locally and sync automatically when internet returns
+        const offlineOrder = { id: `offline-${Date.now()}`, offlinePending: true, ...newOrder };
+        const updatedPending = [offlineOrder, ...pendingOrders];
+        setPendingOrders(updatedPending);
+        localStorage.setItem(`sbp_pending_${appId}`, JSON.stringify(updatedPending));
+        setOrders((prev) => [offlineOrder, ...prev]);
+        setReceiptMode('customer');
+        setReceiptOrder(offlineOrder);
       } else {
         const localOrder = { id: `local-${Date.now()}`, ...newOrder };
         const updated = [localOrder, ...orders];
         setOrders(updated);
         localStorage.setItem(LS_ORDERS_KEY, JSON.stringify(updated));
+        setReceiptMode('customer');
         setReceiptOrder(localOrder);
+      }
+
+      // --- Auto Deduct Stock Inventory ---
+      const updatedMenu = menuItems.map((m) => {
+        const sold = cart.find((c) => c.id === m.id);
+        if (!sold) return m;
+        const currentStock = typeof m.stock === 'number' ? m.stock : 50;
+        const newStock = Math.max(0, currentStock - sold.qty);
+        return { ...m, stock: newStock };
+      });
+      setMenuItems(updatedMenu);
+      localStorage.setItem(LS_MENU_KEY, JSON.stringify(updatedMenu));
+      if (isFirebaseConfigured && isOnline) {
+        cart.forEach(async (sold) => {
+          const item = updatedMenu.find((m) => m.id === sold.id);
+          if (item) {
+            try {
+              await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'menu_items', item.id), item);
+            } catch (e) {
+              console.error('Stock update error:', e);
+            }
+          }
+        });
       }
 
       setCart([]);
@@ -485,8 +567,10 @@ export default function App() {
       setCustomerPhone('');
       setDeliveryAddress('');
       notify(
-        isFirebaseConfigured
-          ? `Order ${orderNumber} saved & synced to cloud!`
+        !isOnline
+          ? `Order ${orderNumber} saved OFFLINE! Net aate hi sync hoga.`
+          : isFirebaseConfigured
+          ? `Order ${orderNumber} saved & stock updated!`
           : `Order ${orderNumber} saved locally!`
       );
     } catch (err) {
@@ -531,12 +615,14 @@ export default function App() {
 
     try {
       const id = editingItem ? editingItem.id : `m-${Date.now()}`;
+      const stockNum = Number(itemForm.stock);
       const payload = {
         id,
         name: itemForm.name.trim(),
         category: itemForm.category,
         price: priceNum,
         costPrice: isNaN(costNum) ? 0 : costNum,
+        stock: isNaN(stockNum) ? 50 : Math.max(0, stockNum),
         emoji: itemForm.emoji || CATEGORY_EMOJI[itemForm.category] || '🍽️',
         image: (itemForm.image || '').trim() || CATEGORY_IMAGES[itemForm.category] || '',
         available: true,
@@ -554,7 +640,7 @@ export default function App() {
       notify(editingItem ? 'Menu item updated!' : 'New item added to menu!');
       setShowMenuModal(false);
       setEditingItem(null);
-      setItemForm({ name: '', category: 'Burgers', price: '', costPrice: '', emoji: '🍔', image: '' });
+      setItemForm({ name: '', category: 'Burgers', price: '', costPrice: '', stock: '50', emoji: '🍔', image: '' });
     } catch (err) {
       console.error('Menu save error:', err);
       notify('Error saving menu item.');
@@ -873,9 +959,13 @@ export default function App() {
                 {SHOP_INFO.name}
               </h1>
               <div className="flex items-center gap-2 text-[11px] text-stone-300">
-                <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
+                <span className={`inline-flex items-center gap-1 font-medium ${isOnline ? 'text-emerald-400' : 'text-amber-400'}`}>
                   <Wifi className="w-3 h-3" />
-                  {cloudSynced ? 'Live Cloud Synced' : 'Syncing...'}
+                  {!isOnline
+                    ? `Offline Mode${pendingOrders.length > 0 ? ` (${pendingOrders.length} pending)` : ''}`
+                    : cloudSynced
+                    ? 'Live Cloud Synced'
+                    : 'Syncing...'}
                 </span>
                 <span>•</span>
                 <span className="truncate">
@@ -979,9 +1069,14 @@ export default function App() {
                       </h3>
 
                       <div className="mt-2 flex items-center justify-between">
-                        <span className="text-base font-extrabold text-red-600">
-                          Rs. {item.price}
-                        </span>
+                        <div>
+                          <span className="text-base font-extrabold text-red-600 block">
+                            Rs. {item.price}
+                          </span>
+                          <span className={`text-[10px] font-bold ${(typeof item.stock === 'number' ? item.stock : 50) <= 5 ? 'text-red-500' : 'text-stone-400'}`}>
+                            Stock: {typeof item.stock === 'number' ? item.stock : 50}
+                          </span>
+                        </div>
                         <span className="w-7 h-7 rounded-full bg-stone-900 text-amber-400 flex items-center justify-center shrink-0">
                           <Plus className="w-4 h-4" />
                         </span>
@@ -1346,7 +1441,7 @@ export default function App() {
                 <button
                   onClick={() => {
                     setEditingItem(null);
-                    setItemForm({ name: '', category: 'Burgers', price: '', costPrice: '', emoji: '🍔', image: '' });
+                    setItemForm({ name: '', category: 'Burgers', price: '', costPrice: '', stock: '50', emoji: '🍔', image: '' });
                     setShowMenuModal(true);
                   }}
                   className="px-3.5 py-2 rounded-xl bg-amber-500 text-stone-950 font-extrabold text-xs flex items-center gap-1.5 shadow-sm"
@@ -1527,7 +1622,7 @@ export default function App() {
                       <div className="min-w-0">
                         <div className="text-xs font-bold truncate">{item.name}</div>
                         <div className="text-[10px] text-stone-500">
-                          Sale: <strong>Rs. {item.price}</strong> • Cost: Rs. {item.costPrice || 0} • Profit: <span className="text-emerald-600 font-bold">Rs. {item.price - (item.costPrice || 0)}</span>
+                          Sale: <strong>Rs. {item.price}</strong> • Cost: Rs. {item.costPrice || 0} • Profit: <span className="text-emerald-600 font-bold">Rs. {item.price - (item.costPrice || 0)}</span> • Stock: <strong className={(typeof item.stock === 'number' ? item.stock : 50) <= 5 ? 'text-red-600' : 'text-stone-700'}>{typeof item.stock === 'number' ? item.stock : 50}</strong>
                         </div>
                       </div>
                     </div>
@@ -1539,6 +1634,7 @@ export default function App() {
                           category: item.category,
                           price: String(item.price),
                           costPrice: String(item.costPrice || 0),
+                          stock: String(typeof item.stock === 'number' ? item.stock : 50),
                           emoji: item.emoji || CATEGORY_EMOJI[item.category] || '🍽️',
                           image: item.image || CATEGORY_IMAGES[item.category] || '',
                         });
@@ -1682,81 +1778,119 @@ export default function App() {
         </div>
       </nav>
 
-      {/* ==================== THERMAL RECEIPT MODAL ==================== */}
+      {/* ==================== THERMAL RECEIPT & KOT MODAL ==================== */}
       {receiptOrder && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
           <div className="bg-white text-black w-full max-w-sm rounded-2xl overflow-hidden shadow-2xl">
+            <div className="p-2 bg-stone-100 border-b border-stone-200 grid grid-cols-2 gap-1.5">
+              <button
+                onClick={() => setReceiptMode('customer')}
+                className={`py-1.5 rounded-xl text-xs font-bold transition-all ${
+                  receiptMode === 'customer' ? 'bg-stone-900 text-amber-400' : 'bg-white text-stone-600 border border-stone-200'
+                }`}
+              >
+                Customer Bill
+              </button>
+              <button
+                onClick={() => setReceiptMode('kot')}
+                className={`py-1.5 rounded-xl text-xs font-bold transition-all ${
+                  receiptMode === 'kot' ? 'bg-red-600 text-white' : 'bg-white text-stone-600 border border-stone-200'
+                }`}
+              >
+                KOT (Kitchen)
+              </button>
+            </div>
             <div className="p-5 font-mono text-xs leading-relaxed" id="thermal-receipt">
-              <div className="text-center border-b border-dashed border-black pb-3 mb-3">
-                <div className="text-[10px] uppercase">{SHOP_INFO.subHeader}</div>
-                <div className="text-lg font-extrabold tracking-tight">
-                  {SHOP_INFO.name}
-                </div>
-                <div className="italic text-[10px]">{SHOP_INFO.tagline}</div>
-                <div className="mt-1 text-[10px]">{SHOP_INFO.address}</div>
-                <div className="text-[10px]">
-                  {SHOP_INFO.contactPerson}: {SHOP_INFO.phone}
-                </div>
-                <div className="text-[10px] font-bold mt-0.5">
-                  JazzCash / Easypaisa: {SHOP_INFO.wallet}
-                </div>
-              </div>
-
-              <div className="space-y-0.5 border-b border-dashed border-black pb-2 mb-2 text-[11px]">
-                <div className="flex justify-between">
-                  <span>Order #:</span>
-                  <span className="font-bold">{receiptOrder.orderNumber}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>Date (PKT):</span>
-                  <span>{formatPKT(receiptOrder.createdAt)}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>Type:</span>
-                  <span className="font-bold">{receiptOrder.orderType}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>Payment:</span>
-                  <span className="font-bold">{receiptOrder.paymentMethod}</span>
-                </div>
-                {receiptOrder.customerName && (
-                  <div className="flex justify-between">
-                    <span>Customer:</span>
-                    <span>{receiptOrder.customerName}</span>
+              {receiptMode === 'kot' ? (
+                <>
+                  <div className="text-center border-b border-dashed border-black pb-3 mb-3">
+                    <div className="text-lg font-extrabold tracking-tight">KITCHEN ORDER (KOT)</div>
+                    <div className="text-xs font-bold mt-1">Order #: {receiptOrder.orderNumber}</div>
+                    <div className="text-[11px]">{receiptOrder.orderType} • {formatPKT(receiptOrder.createdAt)}</div>
                   </div>
-                )}
-                {receiptOrder.customerPhone && (
-                  <div className="flex justify-between">
-                    <span>Phone:</span>
-                    <span>{receiptOrder.customerPhone}</span>
+                  <div className="space-y-2 border-b border-dashed border-black pb-3 mb-3">
+                    {(receiptOrder.items || []).map((it, idx) => (
+                      <div key={idx} className="flex justify-between text-sm font-extrabold">
+                        <span>{it.qty}x {it.name}</span>
+                      </div>
+                    ))}
                   </div>
-                )}
-              </div>
-
-              <div className="border-b border-dashed border-black pb-2 mb-2 space-y-1">
-                <div className="flex justify-between font-bold text-[11px]">
-                  <span>Item</span>
-                  <span>Amount</span>
-                </div>
-                {(receiptOrder.items || []).map((it, idx) => (
-                  <div key={idx} className="flex justify-between text-[11px]">
-                    <span className="pr-2">
-                      {it.qty}x {it.name}
-                    </span>
-                    <span className="shrink-0">Rs.{it.price * it.qty}</span>
+                  <div className="text-center text-[10px] font-bold">Prepare Fresh & Fast!</div>
+                </>
+              ) : (
+                <>
+                  <div className="text-center border-b border-dashed border-black pb-3 mb-3">
+                    <div className="text-[10px] uppercase">{SHOP_INFO.subHeader}</div>
+                    <div className="text-lg font-extrabold tracking-tight">
+                      {SHOP_INFO.name}
+                    </div>
+                    <div className="italic text-[10px]">{SHOP_INFO.tagline}</div>
+                    <div className="mt-1 text-[10px]">{SHOP_INFO.address}</div>
+                    <div className="text-[10px]">
+                      {SHOP_INFO.contactPerson}: {SHOP_INFO.phone}
+                    </div>
+                    <div className="text-[10px] font-bold mt-0.5">
+                      JazzCash / Easypaisa: {SHOP_INFO.wallet}
+                    </div>
                   </div>
-                ))}
-              </div>
 
-              <div className="flex justify-between text-sm font-extrabold mb-3">
-                <span>TOTAL BILL</span>
-                <span>Rs. {receiptOrder.total}</span>
-              </div>
+                  <div className="space-y-0.5 border-b border-dashed border-black pb-2 mb-2 text-[11px]">
+                    <div className="flex justify-between">
+                      <span>Order #:</span>
+                      <span className="font-bold">{receiptOrder.orderNumber}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Date (PKT):</span>
+                      <span>{formatPKT(receiptOrder.createdAt)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Type:</span>
+                      <span className="font-bold">{receiptOrder.orderType}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Payment:</span>
+                      <span className="font-bold">{receiptOrder.paymentMethod}</span>
+                    </div>
+                    {receiptOrder.customerName && (
+                      <div className="flex justify-between">
+                        <span>Customer:</span>
+                        <span>{receiptOrder.customerName}</span>
+                      </div>
+                    )}
+                    {receiptOrder.customerPhone && (
+                      <div className="flex justify-between">
+                        <span>Phone:</span>
+                        <span>{receiptOrder.customerPhone}</span>
+                      </div>
+                    )}
+                  </div>
 
-              <div className="text-center text-[10px] border-t border-dashed border-black pt-2">
-                <div className="font-bold">{SHOP_INFO.deliveryBadge}</div>
-                <div>Thank you for visiting!</div>
-              </div>
+                  <div className="border-b border-dashed border-black pb-2 mb-2 space-y-1">
+                    <div className="flex justify-between font-bold text-[11px]">
+                      <span>Item</span>
+                      <span>Amount</span>
+                    </div>
+                    {(receiptOrder.items || []).map((it, idx) => (
+                      <div key={idx} className="flex justify-between text-[11px]">
+                        <span className="pr-2">
+                          {it.qty}x {it.name}
+                        </span>
+                        <span className="shrink-0">Rs.{it.price * it.qty}</span>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="flex justify-between text-sm font-extrabold mb-3">
+                    <span>TOTAL BILL</span>
+                    <span>Rs. {receiptOrder.total}</span>
+                  </div>
+
+                  <div className="text-center text-[10px] border-t border-dashed border-black pt-2">
+                    <div className="font-bold">{SHOP_INFO.deliveryBadge}</div>
+                    <div>Thank you for visiting!</div>
+                  </div>
+                </>
+              )}
             </div>
 
             <div className="p-3 bg-stone-100 border-t border-stone-200 grid grid-cols-2 gap-2">
@@ -1828,9 +1962,9 @@ export default function App() {
                 ))}
               </select>
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-3 gap-2">
               <div>
-                <label className="block text-xs font-bold text-stone-600 mb-1">Sale Price (PKR)</label>
+                <label className="block text-xs font-bold text-stone-600 mb-1">Sale Price</label>
                 <input
                   type="number"
                   required
@@ -1838,18 +1972,29 @@ export default function App() {
                   value={itemForm.price}
                   onChange={(e) => setItemForm({ ...itemForm, price: e.target.value })}
                   placeholder="350"
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 text-sm"
+                  className="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm"
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-stone-600 mb-1">Cost Price (Laagat)</label>
+                <label className="block text-xs font-bold text-stone-600 mb-1">Cost Price</label>
                 <input
                   type="number"
                   min="0"
                   value={itemForm.costPrice}
                   onChange={(e) => setItemForm({ ...itemForm, costPrice: e.target.value })}
                   placeholder="220"
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 text-sm"
+                  className="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-stone-600 mb-1">Stock Qty</label>
+                <input
+                  type="number"
+                  min="0"
+                  value={itemForm.stock}
+                  onChange={(e) => setItemForm({ ...itemForm, stock: e.target.value })}
+                  placeholder="50"
+                  className="w-full px-3 py-2.5 rounded-xl border border-stone-300 text-sm"
                 />
               </div>
             </div>
